@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setMainHttpClient } from '../../../network/http-client'
 import SyncDatabase from '../../../sqlite/sync-database'
-import type { OpenCodeGoApiKeyResolution } from './opencode-go-api-key-source'
-import { fetchOpenCodeGoUsage } from './opencode-go-usage-source-selection'
+import {
+  fetchOpenCodeGoUsage,
+  type OpenCodeGoUsageSourceInput
+} from './opencode-go-usage-source-selection'
 import type * as UsageFetcher from './opencode-go-usage-fetcher'
 
 const readerWorker = vi.hoisted(() => ({ crash: false }))
@@ -77,40 +79,103 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function writeConsoleLogin(orgID: string): void {
+type CredentialRow = { integration: string; active: 0 | 1 | null; value: Record<string, unknown> }
+
+function consoleLogin(orgID?: string, overrides: Record<string, unknown> = {}): CredentialRow {
   const value = {
     type: 'oauth',
     methodID: 'device',
     access: 'fixture-console-access',
     refresh: 'fixture-console-refresh',
     expires: Date.UTC(3000, 0, 1),
-    metadata: { server: 'https://opencode.ai/console', orgID }
+    metadata: { server: 'https://opencode.ai/console', orgID },
+    ...overrides
   }
+  return { integration: 'opencode', active: 1, value }
+}
+
+// Later rows are newer (time_created).
+function writeCredentials(...rows: CredentialRow[]): void {
   const db = new SyncDatabase(join(root, 'opencode', 'opencode.db'))
   try {
     db.exec(CREDENTIAL_TABLE)
-    db.prepare(
-      `INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
-       VALUES ('cred_console', 'opencode', 'Personal', ?, 1, 1, 1)`
-    ).run(JSON.stringify(value))
+    rows.forEach((row, index) => {
+      db.prepare(
+        `INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
+         VALUES (?, ?, 'Personal', ?, ?, ?, ?)`
+      ).run(`cred_${index}`, row.integration, JSON.stringify(row.value), row.active, index, index)
+    })
   } finally {
     db.close()
   }
 }
 
-async function fetchUsage(
-  options: {
-    force?: boolean
-    cookie?: string
-    onApiKeyResolved?: (resolution: OpenCodeGoApiKeyResolution) => void
-  } = {}
-) {
+async function fetchUsage(options: Partial<OpenCodeGoUsageSourceInput> = {}) {
   return fetchOpenCodeGoUsage({ environment, backend: 'v2', cookie: '', ...options })
 }
 
+const sentCredentials = () =>
+  requests.map((headers) => [headers.get('authorization'), headers.get('x-opencode-org-id')])
+
 describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
+  it.each<[string, CredentialRow[], (string | null)[]]>([
+    [
+      'the active sign-in over a newer inactive one',
+      [consoleLogin('org_active'), { ...consoleLogin('org_old', { access: 'old' }), active: 0 }],
+      ['Bearer fixture-console-access', 'org_active']
+    ],
+    [
+      'a Console service-account key',
+      [
+        consoleLogin(undefined, {
+          type: 'key',
+          key: 'fixture-service-key',
+          metadata: { orgID: 'org_key' }
+        })
+      ],
+      ['Bearer fixture-service-key', 'org_key']
+    ],
+    [
+      'a /connect Go key ahead of the sign-in',
+      [
+        consoleLogin('org_go_key'),
+        { integration: 'opencode-go', active: null, value: { type: 'key', key: 'fixture-go-key' } }
+      ],
+      ['Bearer fixture-go-key', null]
+    ]
+  ])('sends %s', async (_case, rows, sent) => {
+    writeCredentials(...rows)
+    await fetchUsage()
+    expect(sentCredentials()).toEqual([sent])
+  })
+
+  // OPENCODE_API_KEY still goes out only if the reader answered missing, not unreadable.
+  it.each<[string, CredentialRow]>([
+    ['a sign-in without an org (likely a Zen key)', consoleLogin()],
+    [
+      'a sign-in from another console server',
+      consoleLogin(undefined, {
+        metadata: { server: 'https://console.example.com', orgID: 'org_x' }
+      })
+    ],
+    [
+      'an expired sign-in Orca must not refresh',
+      consoleLogin('org_expired', { expires: Date.UTC(2000, 0, 1) })
+    ],
+    ['an external sign-in', { integration: 'opencode', active: 1, value: { type: 'external' } }],
+    [
+      'other integrations',
+      { integration: 'anthropic', active: 1, value: { type: 'key', key: 'x' } }
+    ]
+  ])('ignores %s', async (_case, row) => {
+    writeCredentials(row)
+    environment.OPENCODE_API_KEY = 'fixture-env-key'
+    await fetchUsage()
+    expect(sentCredentials()).toEqual([['Bearer fixture-env-key', null]])
+  })
+
   it('reads Go usage for the signed-in org when no Go key exists', async () => {
-    writeConsoleLogin('org_go')
+    writeCredentials(consoleLogin('org_go'))
     const result = await fetchUsage()
     expect(result).toMatchObject({
       status: 'ok',
@@ -123,7 +188,7 @@ describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
 
   // A Zen-only sign-in must not mask a Go key that worked before sign-ins were read.
   it('keeps an auth.json Go key ahead of the sign-in', async () => {
-    writeConsoleLogin('org_zen_only')
+    writeCredentials(consoleLogin('org_zen_only'))
     writeFileSync(
       join(root, 'opencode', 'auth.json'),
       JSON.stringify({ 'opencode-go': { type: 'api', key: 'fixture-auth-file-key' } })
@@ -134,7 +199,7 @@ describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
   })
 
   it('keeps OPENCODE_API_KEY ahead of the sign-in', async () => {
-    writeConsoleLogin('org_zen_only')
+    writeCredentials(consoleLogin('org_zen_only'))
     environment.OPENCODE_API_KEY = 'fixture-env-key'
     await fetchUsage()
     expect(requests[0].get('authorization')).toBe('Bearer fixture-env-key')
@@ -142,7 +207,7 @@ describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
 
   // Most OpenCode 2 users have a Zen-only sign-in; it must look exactly like no Go credential.
   it('stays hidden until its org returns Go usage, then reports errors until Go is refused', async () => {
-    writeConsoleLogin('org_sequence')
+    writeCredentials(consoleLogin('org_sequence'))
     const configured: boolean[] = []
     const poll = async (status: number, body: string) => {
       nextResponse = { status, body }
@@ -163,13 +228,13 @@ describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
 
   // A session cookie also carries the Zen balance and the workspace override.
   it('keeps a configured session cookie ahead of the sign-in', async () => {
-    writeConsoleLogin('org_go_with_cookie')
+    writeCredentials(consoleLogin('org_go_with_cookie'))
     expect(await fetchUsage({ cookie: 'auth=fixture-cookie' })).toMatchObject({ status: 'ok' })
     expect(requests).toHaveLength(0)
   })
 
   it('withholds OPENCODE_API_KEY when the credential worker crashes', async () => {
-    writeConsoleLogin('org_worker_crash')
+    writeCredentials(consoleLogin('org_worker_crash'))
     environment.OPENCODE_API_KEY = 'fixture-env-key'
     readerWorker.crash = true
     expect(await fetchUsage()).toMatchObject({
@@ -181,7 +246,7 @@ describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
 
   // A failure from an unproven org is not a Go verdict, but automated polls must not keep asking.
   it('backs off an unproven org after a server error until a user refresh', async () => {
-    writeConsoleLogin('org_unproven_failure')
+    writeCredentials(consoleLogin('org_unproven_failure'))
     nextResponse = { status: 500, body: '' }
     await fetchUsage()
     expect(await fetchUsage()).toMatchObject({ status: 'unavailable' })
@@ -192,7 +257,7 @@ describe('fetchOpenCodeGoUsage with an OpenCode 2 Console sign-in', () => {
 
   // OpenCode reads any 403 for a Console org as no Go there, not only EntitlementError bodies.
   it('stops asking a refused org on automated polls until the recheck interval or a user refresh', async () => {
-    writeConsoleLogin('org_zen_recheck')
+    writeCredentials(consoleLogin('org_zen_recheck'))
     nextResponse = { status: 403, body: '' }
     await fetchUsage()
     expect(await fetchUsage()).toMatchObject({ status: 'unavailable' })

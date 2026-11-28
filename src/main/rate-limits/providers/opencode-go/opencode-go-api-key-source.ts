@@ -121,7 +121,7 @@ function isMissingPathError(error: unknown): boolean {
 
 /** OpenCode 2 imports auth.json once, then /connect writes SQLite; fresh installs can have no legacy entry.
  * V1 can also populate the table, so only V2 execution authority may select it.
- * Distinguish absent keys from database discovery/open/query failures; reads run in the SQLite worker. */
+ * Distinguish absent keys from database discovery/open/query failures. */
 export async function readOpenCodeCredentialDatabaseGoKey(
   environment: NodeJS.ProcessEnv = process.env
 ): Promise<OpenCodeCredentialDatabaseGoKeyRead> {
